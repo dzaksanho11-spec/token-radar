@@ -9,7 +9,11 @@
 // protocols it leaves out. No protocol name is ever special-cased —
 // everything below is derived from the ten fields the snapshot carries.
 //
-// The value model, "radar-3", prices a protocol in two steps.
+// The value model, "radar-4", prices a protocol in two steps. It keeps
+// radar-3's size compression and launch multiple, and changes only what
+// "quality" means: quality is now scored relative to the protocol's own
+// category, then shrunk back toward the global ranking so a tiny
+// category cannot crown its only member (see step 2b).
 //
 //   1. Size, compressed. A token's value does not grow in step with the
 //      value its protocol secures: doubling TVL does not double what a
@@ -52,6 +56,27 @@
 //      0 .. 1. Each extra chain up to five widens the user base a token
 //      could serve; the sixth chain adds nothing. Breadth carries 0.20:
 //      reach helps, but it is the weakest of the three signals.
+//
+//   2b. Quality, relative to category, with a shrinkage guard. A raw
+//      quality of 0.60 means something different in a category where
+//      every protocol scores 0.55 than in one where most score 0.80,
+//      so radar-4 replaces the raw quality with a percentile blend:
+//
+//        quality_cat = share of the protocol's category (on the board)
+//                      whose radar-3 quality is <= its own
+//        quality_global = the same share over the whole board
+//        w = n / (n + k), n = category size on the board, k = 5
+//        quality = w x quality_cat + (1 - w) x quality_global
+//
+//      The multiple and the implied value then use this blended
+//      quality; size (effective TVL) stays global, only quality is
+//      judged relatively. The shrinkage is the guard against the
+//      small-category artefact: a category of one (Payments, n=1)
+//      gets w = 1/6, so its only member is mostly judged globally
+//      instead of automatically ranking first in its category, while
+//      a large category (n=34) gets w = 0.87 and is judged almost
+//      purely against its peers. A category no protocol names is
+//      grouped under "(none)" and counts the same way.
 //
 //      The multiple's floor (0.05) and ceiling (0.50) are the radar's
 //      own calibration: a token at launch is worth a small fraction of
@@ -104,6 +129,9 @@ export interface ModelConstants {
   maturity_days: number;
   unknown_age_days: number;
   breadth_chains: number;
+  /** Shrinkage strength for the category-relative quality (radar-4):
+   *  w = n / (n + category_guard_k), n = category size on the board. */
+  category_guard_k: number;
 }
 
 export const MODEL: ModelConstants = {
@@ -119,10 +147,11 @@ export const MODEL: ModelConstants = {
   maturity_days: 1460,
   unknown_age_days: 180,
   breadth_chains: 5,
+  category_guard_k: 5,
 };
 
 /** The model's version label, shown by the dashboard. */
-export const MODEL_VERSION = 'radar-3';
+export const MODEL_VERSION = 'radar-4';
 
 /** How many live-token protocols the dashboard's Live token view carries. */
 export const LIVE_ROWS = 24;
@@ -183,6 +212,11 @@ export interface BoardRow {
     quality: number;
     multiple: number;
     age_days: number | null;
+    /** Radar-4: the blended quality's two percentiles and the guard. */
+    quality_category_pct: number;
+    quality_global_pct: number;
+    category_n: number;
+    category_weight: number;
   };
   model_breakdown: string;
   farm_steps: string[];
@@ -209,6 +243,10 @@ export interface RadarRow {
   breadth_norm: number;
   quality: number;
   multiple: number;
+  quality_category_pct: number;
+  quality_global_pct: number;
+  category_n: number;
+  category_weight: number;
   model_breakdown: string;
   farm_steps: string[];
   watchlist: boolean;
@@ -312,17 +350,41 @@ export function impliedValue(
   return { implied, effectiveTvl, growthPct, growthNorm, ageNorm, breadthNorm, quality, multiple, age };
 }
 
-/** One row's model as a line a reader can audit without the code. */
+/** The radar-4 blend for one row: its quality judged against its own
+ *  category and against the whole board, and how far the guard lets the
+ *  category judgement count. */
+export interface QualityBlend {
+  quality: number;
+  multiple: number;
+  categoryPct: number;
+  globalPct: number;
+  categoryN: number;
+  weight: number;
+}
+
+/** One row's model as a line a reader can audit without the code. When
+ *  `blend` is given (radar-4), the line also shows the category-relative
+ *  quality that replaced the raw radar-3 quality. */
 export function modelBreakdown(
   protocol: SnapshotProtocol,
   scored: ReturnType<typeof impliedValue>,
+  blend?: QualityBlend,
 ): string {
   const growthShown = `${scored.growthPct > 0 ? '+' : ''}${scored.growthPct.toFixed(1)}%`;
   const ageShown = scored.age === null ? 'unknown (180d used)' : `${scored.age}d`;
-  return (
-    `eff. TVL ${millions(scored.effectiveTvl)} x multiple ${scored.multiple.toFixed(3)} = ${millions(scored.implied)} ` +
+  const quality = blend !== undefined ? blend.quality : scored.quality;
+  const multiple = blend !== undefined ? blend.multiple : scored.multiple;
+  const implied = Math.max(1, Math.round(scored.effectiveTvl * multiple));
+  const base =
+    `eff. TVL ${millions(scored.effectiveTvl)} x multiple ${multiple.toFixed(3)} = ${millions(implied)} ` +
     `(growth ${scored.growthNorm.toFixed(3)} at ${growthShown}, age ${scored.ageNorm.toFixed(3)} at ${ageShown}, ` +
-    `breadth ${scored.breadthNorm.toFixed(3)} on ${protocol.chains.length} chain${protocol.chains.length === 1 ? '' : 's'} -> quality ${scored.quality.toFixed(3)})`
+    `breadth ${scored.breadthNorm.toFixed(3)} on ${protocol.chains.length} chain${protocol.chains.length === 1 ? '' : 's'} -> quality ${quality.toFixed(3)})`;
+  if (blend === undefined) return base;
+  return (
+    base +
+    ` Quality is category-relative (radar-4): raw quality ${scored.quality.toFixed(3)} is the ` +
+    `${blend.categoryPct.toFixed(3)} percentile in ${protocol.category ?? '(none)'} (n=${blend.categoryN}) and the ` +
+    `${blend.globalPct.toFixed(3)} percentile globally, blended with w=${blend.weight.toFixed(3)} (k=${MODEL.category_guard_k}).`
   );
 }
 
@@ -611,7 +673,21 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   return steps;
 }
 
-/** The protocols the board ranks, strongest first, with ranks 1..n. */
+/** Share of `rows` whose radar-3 quality is at most `quality`: the
+ *  percentile of one row inside a population, ties counted in. */
+function qualityPercentile(
+  rows: { value: ReturnType<typeof impliedValue> }[],
+  quality: number,
+): number {
+  return rows.filter((x) => x.value.quality <= quality).length / rows.length;
+}
+
+/** The protocols the board ranks, strongest first, with ranks 1..n.
+ *  Radar-4: the radar-3 quality of every scored protocol is replaced
+ *  by the Guard B blend of its percentile inside its own category and
+ *  its percentile over the whole board (w = n / (n + k), k = 5), and
+ *  the multiple and implied value are recomputed from that blended
+ *  quality. Size stays global; only quality is judged relatively. */
 export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): BoardRow[] {
   const bySlug = new Map(snapshot.protocols.map((p) => [p.slug, p]));
   const chosen = new Map<string, SnapshotProtocol>();
@@ -626,10 +702,29 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     const value = impliedValue(p, snapshot.as_of, model);
     return { protocol: p, value };
   });
-  scored.sort(
-    (a, b) => b.value.implied - a.value.implied || (a.protocol.slug < b.protocol.slug ? -1 : a.protocol.slug > b.protocol.slug ? 1 : 0),
+  const byCategory = new Map<string, typeof scored>();
+  for (const s of scored) {
+    const category = s.protocol.category ?? '(none)';
+    const rows = byCategory.get(category);
+    if (rows === undefined) byCategory.set(category, [s]);
+    else rows.push(s);
+  }
+  const blended = scored.map((s) => {
+    const rows = byCategory.get(s.protocol.category ?? '(none)')!;
+    const n = rows.length;
+    const weight = n / (n + model.category_guard_k);
+    const categoryPct = qualityPercentile(rows, s.value.quality);
+    const globalPct = qualityPercentile(scored, s.value.quality);
+    const quality = weight * categoryPct + (1 - weight) * globalPct;
+    const multiple = model.multiple_floor + model.multiple_range * quality;
+    const implied = Math.max(1, Math.round(s.value.effectiveTvl * multiple));
+    const blend: QualityBlend = { quality, multiple, categoryPct, globalPct, categoryN: n, weight };
+    return { protocol: s.protocol, value: s.value, blend, implied };
+  });
+  blended.sort(
+    (a, b) => b.implied - a.implied || (a.protocol.slug < b.protocol.slug ? -1 : a.protocol.slug > b.protocol.slug ? 1 : 0),
   );
-  return scored.map((s, index) => ({
+  return blended.map((s, index) => ({
     rank: index + 1,
     slug: s.protocol.slug,
     name: s.protocol.name,
@@ -643,7 +738,7 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     symbol: s.protocol.symbol,
     token_status: 'pre-token',
     age_days: s.value.age,
-    implied_value_usd: s.value.implied,
+    implied_value_usd: s.implied,
     model: {
       size_exponent: model.size_exponent,
       effective_tvl_usd: Math.round(s.value.effectiveTvl),
@@ -651,11 +746,15 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
       growth_norm: round4(s.value.growthNorm),
       age_norm: round4(s.value.ageNorm),
       breadth_norm: round4(s.value.breadthNorm),
-      quality: round4(s.value.quality),
-      multiple: round4(s.value.multiple),
+      quality: round4(s.blend.quality),
+      multiple: round4(s.blend.multiple),
       age_days: s.value.age,
+      quality_category_pct: round4(s.blend.categoryPct),
+      quality_global_pct: round4(s.blend.globalPct),
+      category_n: s.blend.categoryN,
+      category_weight: round4(s.blend.weight),
     },
-    model_breakdown: modelBreakdown(s.protocol, s.value),
+    model_breakdown: modelBreakdown(s.protocol, s.value, s.blend),
     farm_steps: farmSteps(s.protocol, s.value.age).map(stepText),
   }));
 }
@@ -698,6 +797,10 @@ export function radarRow(row: BoardRow, watchlist: string[] = []): RadarRow {
     breadth_norm: row.model.breadth_norm,
     quality: row.model.quality,
     multiple: row.model.multiple,
+    quality_category_pct: row.model.quality_category_pct,
+    quality_global_pct: row.model.quality_global_pct,
+    category_n: row.model.category_n,
+    category_weight: row.model.category_weight,
     model_breakdown: row.model_breakdown,
     farm_steps: row.farm_steps,
     watchlist: watchlist.includes(row.slug),
