@@ -1,4 +1,4 @@
-// Token Radar dashboard, radar-3.
+// Token Radar dashboard, radar-4.
 //
 // Reads window.RADAR (written beside dashboard/ by main.ts) and renders
 // the ranked board as a filterable table, a per-protocol detail view with
@@ -55,25 +55,62 @@
     return Math.max(0, Math.round(days)) + 'd';
   }
 
-  // The model in one function, radar-3: the page recomputes a row from
+  // The model in two functions, radar-4: the page recomputes a row from
   // the snapshot figures and checks the number board.json carries, so
   // the page's code and the board's data are visibly the same arithmetic.
   // Size is TVL compressed to the 0.75 power, so giants lead but never
   // win by size alone; the launch multiple (0.05 .. 0.50) is a quality
-  // score from growth, age and breadth. The sandbox changes only the
-  // two constants it shows; the submitted board is the model as shipped,
-  // and a sandbox row is recomputed.
-  function impliedOf(row, model) {
-    const eff = Math.pow(row.tvl_usd / model.size_unit, model.size_exponent) * model.size_unit;
+  // score from growth, age and breadth — judged relative to the row's
+  // own category, then shrunk toward the global percentile with
+  // w = n / (n + k), k = 5, so a category of one cannot crown its only
+  // member. The sandbox changes only the two constants it shows; the
+  // submitted board is the model as shipped, and a sandbox row is
+  // recomputed.
+  function qualityOf(row, model) {
     const rawGrowth = row.change_7d === null || row.change_7d === undefined ? 0 : row.change_7d;
     const growth = Math.min(model.growth_cap, Math.max(model.growth_floor, rawGrowth));
     const growthNorm = (growth - model.growth_floor) / (model.growth_cap - model.growth_floor);
     const age = row.age_days === null || row.age_days === undefined ? model.unknown_age_days : row.age_days;
     const ageNorm = Math.min(Math.max(age, 0), model.maturity_days) / model.maturity_days;
     const breadthNorm = Math.min((row.chains || []).length, model.breadth_chains) / model.breadth_chains;
-    const quality = model.growth_weight * growthNorm + model.age_weight * ageNorm + model.breadth_weight * breadthNorm;
-    const multiple = model.multiple_floor + model.multiple_range * quality;
-    return Math.max(1, Math.round(eff * multiple));
+    return model.growth_weight * growthNorm + model.age_weight * ageNorm + model.breadth_weight * breadthNorm;
+  }
+
+  // The blended implied value of every row under one set of constants,
+  // cached by those constants: the percentile blend needs the whole
+  // board, so one row is never recomputed on its own.
+  let blendCache = { key: '', map: null };
+  function blendedImpliedMap(model) {
+    const key = model.size_exponent + '|' + model.growth_weight;
+    if (blendCache.key === key && blendCache.map) return blendCache.map;
+    const k = model.category_guard_k === undefined ? 5 : model.category_guard_k;
+    const scored = DATA.rows.map((r) => ({
+      slug: r.slug,
+      category: r.category || '(none)',
+      quality: qualityOf(r, model),
+      eff: Math.pow(r.tvl_usd / model.size_unit, model.size_exponent) * model.size_unit,
+    }));
+    const pct = (rows, q) => rows.filter((x) => x.quality <= q).length / rows.length;
+    const byCategory = {};
+    for (const x of scored) {
+      if (!byCategory[x.category]) byCategory[x.category] = [];
+      byCategory[x.category].push(x);
+    }
+    const map = new Map();
+    for (const x of scored) {
+      const rows = byCategory[x.category];
+      const n = rows.length;
+      const w = n / (n + k);
+      const quality = w * pct(rows, x.quality) + (1 - w) * pct(scored, x.quality);
+      const multiple = model.multiple_floor + model.multiple_range * quality;
+      map.set(x.slug, Math.max(1, Math.round(x.eff * multiple)));
+    }
+    blendCache = { key, map };
+    return map;
+  }
+
+  function impliedOf(row, model) {
+    return blendedImpliedMap(model).get(row.slug);
   }
 
   function modelNow() {
@@ -353,8 +390,9 @@
         el('div', null, el('span', { text: 'Size — TVL to the ' + m.size_exponent + ' power' }), el('b', { text: 'compressed' })),
         el('div', null, el('span', { text: 'Growth — 7-day change, clamped ' + m.growth_floor + '% .. +' + m.growth_cap + '%' }), el('b', { text: 'weight ' + m.growth_weight })),
         el('div', null, el('span', { text: 'Age — days listed, capped at ' + m.maturity_days + ' days' }), el('b', { text: 'weight ' + m.age_weight })),
-        el('div', null, el('span', { text: 'Breadth — chains, capped at ' + m.breadth_chains }), el('b', { text: 'weight ' + m.breadth_weight }))),
-      el('p', { class: 'sub', text: 'Size is compressed because a token\u2019s value does not grow in step with the value its protocol secures: doubling TVL does not double what a token is worth. The snapshot\u2019s TVL spans about 550x; the 0.75 power compresses that to about 113x, so giants lead but never win by size alone. Growth is clamped because one week can print +4,448% in this snapshot and must never decide the ranking; it carries the largest weight because it says where the TVL is heading. Age is the track record of running with no token, capped at four years, and an unlisted age uses ' + m.unknown_age_days + ' days. Breadth is reach: each chain up to five widens the user base a token could serve. The multiple runs 0.05 .. 0.50 of the compressed size — the radar\u2019s own calibration, never a market fact. The early radar is every clean pre-token protocol the watchlist leaves out, and the live-token protocols are set aside with their market caps shown.' }),
+        el('div', null, el('span', { text: 'Breadth — chains, capped at ' + m.breadth_chains }), el('b', { text: 'weight ' + m.breadth_weight })),
+        el('div', null, el('span', { text: 'Quality — percentile in its own category, shrunk to the global percentile' }), el('b', { text: 'guard k=' + m.category_guard_k }))),
+      el('p', { class: 'sub', text: 'Size is compressed because a token\u2019s value does not grow in step with the value its protocol secures: doubling TVL does not double what a token is worth. The snapshot\u2019s TVL spans about 550x; the 0.75 power compresses that to about 113x, so giants lead but never win by size alone. Growth is clamped because one week can print +4,448% in this snapshot and must never decide the ranking; it carries the largest weight because it says where the TVL is heading. Age is the track record of running with no token, capped at four years, and an unlisted age uses ' + m.unknown_age_days + ' days. Breadth is reach: each chain up to five widens the user base a token could serve. Radar-4 judges quality relative to the protocol\u2019s own category: a raw quality of 0.60 means something different where every peer scores 0.55 than where most score 0.80, so the quality that prices the multiple is the blend of the category percentile and the global percentile, shrunk with w = n / (n + ' + m.category_guard_k + ') — a category of one is mostly judged globally, a large category almost purely against its peers. The multiple runs 0.05 .. 0.50 of the compressed size — the radar\u2019s own calibration, never a market fact. The early radar is every clean pre-token protocol the watchlist leaves out, and the live-token protocols are set aside with their market caps shown.' }),
       el('h3', { text: 'Model sandbox — try the constants, the board re-ranks' }),
       el('div', { class: 'sandbox' },
         slider('sb-exp', 'Size exponent', 0.5, 1, 0.05, state.sandbox.exponent, (v) => { state.sandbox.exponent = v; sandboxOn = true; render(); }),
@@ -394,7 +432,7 @@
         el('div', null, el('span', { text: 'Seven-day growth' }), el('b', { class: 'num', text: fmtPct(row.change_7d) + ' → ' + row.growth_norm.toFixed(3) })),
         el('div', null, el('span', { text: 'Age with no token' }), el('b', { class: 'num', text: fmtAge(row.age_days) + ' → ' + row.age_norm.toFixed(3) })),
         el('div', null, el('span', { text: 'Chains' }), el('b', { class: 'num', text: String((row.chains || []).length) + ' → ' + row.breadth_norm.toFixed(3) })),
-        el('div', null, el('span', { text: 'Quality (0.45 growth + 0.35 age + 0.20 breadth)' }), el('b', { class: 'num', text: row.quality.toFixed(3) })),
+        el('div', null, el('span', { text: 'Quality — category-relative (raw 0.45 growth + 0.35 age + 0.20 breadth, then percentile blend, guard k=' + DATA.model.category_guard_k + ')' }), el('b', { class: 'num', text: row.quality.toFixed(3) })),
         el('div', null, el('span', { text: 'Launch multiple' }), el('b', { class: 'num', text: row.multiple.toFixed(3) })),
         el('div', null, el('span', { text: 'Implied value' }), el('b', { class: 'num', text: fmtUsd(row.implied_value_usd) }))),
       el('p', { class: 'sub', text: row.model_breakdown }),
